@@ -1,0 +1,1251 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>恐龙跳跃 - Boss 模式</title>
+    <style>
+      :root {
+        --bg: #f7f7f7;
+        --fg: #535353;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: "Arial", "Helvetica Neue", sans-serif;
+      }
+
+      .wrap {
+        width: min(900px, 95vw);
+      }
+
+      canvas {
+        width: 100%;
+        border: 1px solid #d9d9d9;
+        background: var(--bg);
+        image-rendering: pixelated;
+      }
+
+      .hint {
+        margin-top: 10px;
+        text-align: center;
+        font-size: 14px;
+        color: #7a7a7a;
+        letter-spacing: 0.04em;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <canvas id="game" width="900" height="260" aria-label="Boss 模式恐龙游戏"></canvas>
+      <div class="hint">跑酷: 空格/↑ 跳跃，↓ 下蹲，Shift 冲刺。Boss: ←→ 移动，Z 光线，R 重开</div>
+    </div>
+
+    <script>
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      const groundY = 210;
+      const ceilingY = 18;
+      const gravity = 0.72;
+      const jumpVelocity = -14;
+
+      const dino = {
+        x: 60,
+        y: groundY - 48,
+        standW: 44,
+        crouchW: 56,
+        w: 44,
+        standH: 48,
+        crouchH: 30,
+        h: 48,
+        vy: 0,
+        onGround: true,
+        crouching: false,
+        jumpsUsed: 0,
+        runFrame: 0,
+      };
+
+      const keys = { left: false, right: false };
+
+      let gameOver = false;
+      const maxHp = 9;
+      let hp = maxHp;
+      let score = 0;
+      let best = 0;
+      let speed = 7;
+      let tick = 0;
+      let groundOffset = 0;
+      let invincibleUntil = 0;
+
+      let mode = "run"; // run | boss | transition
+      let world = "ground"; // ground | sky
+      let transitionTimer = 0;
+
+      let spawnPhase = "normal";
+      let phaseUntil = 0;
+      let nextSpawnTick = 0;
+      let rapidSpawnsLeft = 0;
+      let nextItemTick = 180;
+
+      let nextBossScore = 150;
+      let bossLevel = 0;
+      let beamCooldown = 0;
+      let nextBossShotTick = 0;
+      let nextBossSkillTick = 0;
+      let beamDamage = 6;
+
+      let dashFrames = 0;
+      let dashDir = 1;
+      let dashCooldown = 0;
+      let dashCooldownMax = 70;
+
+      let toastText = "";
+      let toastUntil = 0;
+
+      const obstacles = [];
+      const items = [];
+      const beams = [];
+      const bossShots = [];
+
+      const boss = {
+        active: false,
+        type: 1,
+        x: 0,
+        y: 0,
+        w: 120,
+        h: 84,
+        hp: 0,
+        maxHp: 0,
+        phase: "idle",
+        vx: 0,
+        vy: 0,
+      };
+
+      function setToast(text, duration = 150) {
+        toastText = text;
+        toastUntil = tick + duration;
+      }
+
+      function setCrouch(active) {
+        const shouldCrouch = active && dino.onGround;
+        if (shouldCrouch === dino.crouching) return;
+
+        const oldH = dino.h;
+        dino.crouching = shouldCrouch;
+        dino.h = shouldCrouch ? dino.crouchH : dino.standH;
+        dino.w = shouldCrouch ? dino.crouchW : dino.standW;
+        dino.y += oldH - dino.h;
+      }
+
+      function jump() {
+        if (gameOver || mode === "transition") return;
+        if (dino.jumpsUsed >= 2) return;
+        if (dino.crouching) setCrouch(false);
+
+        dino.vy = dino.jumpsUsed === 0 ? jumpVelocity : jumpVelocity * 0.85;
+        dino.onGround = false;
+        dino.jumpsUsed += 1;
+      }
+
+      function triggerDash() {
+        if (gameOver || mode === "transition") return;
+        if (dashCooldown > 0 || dashFrames > 0) return;
+
+        dashDir = keys.left ? -1 : 1;
+        dashFrames = 9;
+        dashCooldown = dashCooldownMax;
+      }
+
+      function shootBeam() {
+        if (gameOver || mode !== "boss") return;
+        if (beamCooldown > 0) return;
+
+        beams.push({
+          x: dino.x + dino.w - 2,
+          y: dino.y + (dino.crouching ? 12 : 10),
+          w: 22,
+          h: 4,
+          speed: 16,
+        });
+        beamCooldown = 7;
+      }
+
+      function pickBossReward() {
+        const reward = ["beam", "dash", "heal"][Math.floor(Math.random() * 3)];
+        if (reward === "beam") {
+          beamDamage += 1;
+          setToast("奖励: 光线伤害 +1");
+        } else if (reward === "dash") {
+          dashCooldownMax = Math.max(40, dashCooldownMax - 8);
+          setToast("奖励: 冲刺冷却缩短");
+        } else {
+          hp = Math.min(maxHp, hp + 3);
+          setToast("奖励: 恢复 3 点生命");
+        }
+      }
+
+      function startSkyTransition() {
+        mode = "transition";
+        transitionTimer = 95;
+        obstacles.length = 0;
+        items.length = 0;
+        beams.length = 0;
+        bossShots.length = 0;
+      }
+
+      function startBossMode() {
+        mode = "boss";
+        boss.active = true;
+        bossLevel += 1;
+
+        if (world === "sky") {
+          boss.type = 4;
+        } else {
+          boss.type = ((bossLevel - 1) % 3) + 1;
+        }
+
+        if (boss.type === 1) {
+          boss.w = 104;
+          boss.h = 78;
+          boss.maxHp = 12 + bossLevel * 3;
+          boss.x = canvas.width - boss.w - 40;
+          boss.y = 70;
+        } else if (boss.type === 2) {
+          boss.w = 112;
+          boss.h = 66;
+          boss.maxHp = 16 + bossLevel * 4;
+          boss.x = canvas.width - boss.w - 80;
+          boss.y = 26;
+        } else if (boss.type === 3) {
+          boss.w = 128;
+          boss.h = 92;
+          boss.maxHp = 22 + bossLevel * 5;
+          boss.x = canvas.width - boss.w - 36;
+          boss.y = 76;
+        } else {
+          boss.w = 124;
+          boss.h = 82;
+          const baseHp = 16 + bossLevel * 4;
+          boss.maxHp = baseHp * 3;
+          boss.x = canvas.width - boss.w - 50;
+          boss.y = groundY - boss.h;
+        }
+
+        boss.hp = boss.maxHp;
+        boss.phase = "idle";
+        boss.vx = 0;
+        boss.vy = 0;
+
+        nextBossShotTick = tick + 38;
+        nextBossSkillTick = tick + 90;
+
+        obstacles.length = 0;
+        items.length = 0;
+        beams.length = 0;
+        bossShots.length = 0;
+      }
+
+      function finishBossMode() {
+        mode = "run";
+        boss.active = false;
+        beams.length = 0;
+        bossShots.length = 0;
+        beamCooldown = 0;
+        score += 20;
+
+        pickBossReward();
+
+        if (world === "ground" && bossLevel === 3) {
+          startSkyTransition();
+          return;
+        }
+
+        if (world === "ground") nextBossScore += 150;
+        else nextBossScore += 100;
+      }
+
+      function restart() {
+        gameOver = false;
+        hp = maxHp;
+        score = 0;
+        speed = 7;
+        tick = 0;
+        groundOffset = 0;
+        invincibleUntil = 0;
+
+        mode = "run";
+        world = "ground";
+        transitionTimer = 0;
+
+        spawnPhase = "normal";
+        phaseUntil = 0;
+        nextSpawnTick = 35;
+        rapidSpawnsLeft = 0;
+        nextItemTick = 180;
+
+        nextBossScore = 150;
+        bossLevel = 0;
+        beamCooldown = 0;
+        beamDamage = 6;
+        nextBossShotTick = 0;
+        nextBossSkillTick = 0;
+
+        dashFrames = 0;
+        dashDir = 1;
+        dashCooldown = 0;
+        dashCooldownMax = 70;
+
+        toastText = "";
+        toastUntil = 0;
+
+        boss.active = false;
+
+        obstacles.length = 0;
+        items.length = 0;
+        beams.length = 0;
+        bossShots.length = 0;
+
+        keys.left = false;
+        keys.right = false;
+
+        dino.crouching = false;
+        dino.w = dino.standW;
+        dino.h = dino.standH;
+        dino.x = 60;
+        dino.y = groundY - dino.h;
+        dino.vy = 0;
+        dino.onGround = true;
+        dino.jumpsUsed = 0;
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.code === "Space" || e.code === "ArrowUp") {
+          e.preventDefault();
+          if (gameOver) restart();
+          else jump();
+          return;
+        }
+
+        if (e.code === "ArrowDown") {
+          e.preventDefault();
+          setCrouch(true);
+          return;
+        }
+
+        if (e.code === "ArrowLeft") {
+          e.preventDefault();
+          keys.left = true;
+          return;
+        }
+
+        if (e.code === "ArrowRight") {
+          e.preventDefault();
+          keys.right = true;
+          return;
+        }
+
+        if (e.code === "KeyZ") {
+          e.preventDefault();
+          shootBeam();
+          return;
+        }
+
+        if (e.code === "ShiftLeft" || e.code === "ShiftRight") {
+          e.preventDefault();
+          triggerDash();
+          return;
+        }
+
+        if (e.key.toLowerCase() === "r") restart();
+      });
+
+      document.addEventListener("keyup", (e) => {
+        if (e.code === "ArrowDown") setCrouch(false);
+        if (e.code === "ArrowLeft") keys.left = false;
+        if (e.code === "ArrowRight") keys.right = false;
+      });
+
+      function randomChoice(items) {
+        const total = items.reduce((s, item) => s + item.weight, 0);
+        let pick = Math.random() * total;
+        for (const item of items) {
+          pick -= item.weight;
+          if (pick <= 0) return item.value;
+        }
+        return items[items.length - 1].value;
+      }
+
+      function updateSpawnPhase() {
+        if (tick < phaseUntil) return;
+        spawnPhase = randomChoice([
+          { value: "calm", weight: 0.24 },
+          { value: "normal", weight: 0.46 },
+          { value: "burst", weight: 0.3 },
+        ]);
+        phaseUntil = tick + 140 + Math.floor(Math.random() * 220);
+      }
+
+      function nextGapFrames() {
+        const scoreFactor = Math.min(52, score * 0.085);
+        let base = 74 - scoreFactor;
+        if (spawnPhase === "calm") base += 28;
+        if (spawnPhase === "burst") base -= 24;
+
+        let gap = base + 8 + Math.random() * 108;
+        if (Math.random() < 0.11) gap = 14 + Math.random() * 22;
+        if (Math.random() < 0.19) gap += 32 + Math.random() * 90;
+        if (spawnPhase === "burst" && Math.random() < 0.48) gap *= 0.52;
+        return Math.max(14, Math.floor(gap));
+      }
+
+      function createPoop() {
+        const size = 28 + Math.random() * 14;
+        return {
+          kind: "poop",
+          x: canvas.width + 10,
+          y: groundY - size,
+          baseY: groundY - size,
+          w: size,
+          h: size,
+          bobAmp: 1 + Math.random() * 2.2,
+          bobSpeed: 0.16 + Math.random() * 0.2,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 0.92 + Math.random() * 0.2,
+          hitbox: { x: 2, y: 2, w: size - 4, h: size - 2 },
+        };
+      }
+
+      function createCar() {
+        return {
+          kind: "car",
+          x: canvas.width + 10,
+          y: groundY - 24,
+          baseY: groundY - 24,
+          w: 58,
+          h: 24,
+          bobAmp: 1 + Math.random() * 1.6,
+          bobSpeed: 0.24 + Math.random() * 0.18,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 0.88 + Math.random() * 0.28,
+          hitbox: { x: 4, y: 4, w: 50, h: 20 },
+        };
+      }
+
+      function createRobot() {
+        return {
+          kind: "robot",
+          x: canvas.width + 10,
+          y: groundY - 38,
+          baseY: groundY - 38,
+          w: 34,
+          h: 38,
+          bobAmp: 2 + Math.random() * 2,
+          bobSpeed: 0.2 + Math.random() * 0.22,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 0.9 + Math.random() * 0.26,
+          hitbox: { x: 3, y: 3, w: 28, h: 34 },
+        };
+      }
+
+      function createWingPoop() {
+        const w = 42;
+        const h = 30;
+        const minY = ceilingY + 14;
+        const maxY = ceilingY + 74;
+        return {
+          kind: "wingPoop",
+          x: canvas.width + 10,
+          y: minY,
+          w,
+          h,
+          sweepMin: minY,
+          sweepMax: maxY,
+          bobSpeed: 0.05 + Math.random() * 0.09,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 0.98 + Math.random() * 0.36,
+          hitbox: { x: 8, y: 5, w: 24, h: 22 },
+        };
+      }
+
+      function createMilkTea() {
+        const w = 30;
+        const h = 42;
+        const yBand = 88 + Math.random() * 86;
+        return {
+          kind: "milkTea",
+          x: canvas.width + 70 + Math.random() * 130,
+          y: yBand,
+          baseY: yBand,
+          w,
+          h,
+          bobAmp: 4 + Math.random() * 6,
+          bobSpeed: 0.22 + Math.random() * 0.2,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 1.7 + Math.random() * 1.4,
+          rushFrames: 18 + Math.floor(Math.random() * 22),
+          hitbox: { x: 4, y: 3, w: 22, h: 36 },
+        };
+      }
+
+      function createBird() {
+        const w = 40;
+        const h = 28;
+        const minY = ceilingY + 20;
+        const maxY = ceilingY + 86;
+        return {
+          kind: "bird",
+          x: canvas.width + 10,
+          y: minY,
+          w,
+          h,
+          sweepMin: minY,
+          sweepMax: maxY,
+          bobSpeed: 0.06 + Math.random() * 0.11,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 1 + Math.random() * 0.38,
+          hitbox: { x: 8, y: 6, w: 24, h: 16 },
+        };
+      }
+
+      function createSword() {
+        return {
+          kind: "sword",
+          x: canvas.width + 10,
+          y: groundY - 40,
+          baseY: groundY - 40,
+          w: 16,
+          h: 40,
+          bobAmp: 0.6,
+          bobSpeed: 0.2,
+          bobPhase: Math.random() * Math.PI * 2,
+          drift: 1.3 + Math.random() * 0.35,
+          hitbox: { x: 3, y: 1, w: 10, h: 39 },
+        };
+      }
+
+      function spawnObstacle() {
+        updateSpawnPhase();
+        if (tick < nextSpawnTick) return;
+
+        if (world === "ground") {
+          const kind = randomChoice([
+            { value: "poop", weight: 0.43 },
+            { value: "car", weight: 0.22 },
+            { value: "robot", weight: 0.2 },
+            { value: "wingPoop", weight: 0.1 },
+            { value: "milkTea", weight: 0.05 },
+          ]);
+          if (kind === "poop") obstacles.push(createPoop());
+          else if (kind === "car") obstacles.push(createCar());
+          else if (kind === "robot") obstacles.push(createRobot());
+          else if (kind === "wingPoop") obstacles.push(createWingPoop());
+          else obstacles.push(createMilkTea());
+        } else {
+          const kind = randomChoice([
+            { value: "bird", weight: 0.33 },
+            { value: "wingPoop", weight: 0.28 },
+            { value: "sword", weight: 0.24 },
+            { value: "poop", weight: 0.15 },
+          ]);
+          if (kind === "bird") obstacles.push(createBird());
+          else if (kind === "wingPoop") obstacles.push(createWingPoop());
+          else if (kind === "sword") obstacles.push(createSword());
+          else obstacles.push(createPoop());
+        }
+
+        if (rapidSpawnsLeft > 0) {
+          rapidSpawnsLeft -= 1;
+          nextSpawnTick = tick + (12 + Math.floor(Math.random() * 16));
+          return;
+        }
+
+        if (spawnPhase === "burst" && Math.random() < 0.45) rapidSpawnsLeft = 1 + Math.floor(Math.random() * 2);
+        else if (Math.random() < 0.17) rapidSpawnsLeft = 1;
+
+        if (spawnPhase === "burst" && Math.random() < 0.33) nextSpawnTick = tick + (18 + Math.floor(Math.random() * 18));
+        else nextSpawnTick = tick + nextGapFrames();
+      }
+
+      function spawnItem() {
+        if (tick < nextItemTick || mode !== "run") return;
+        nextItemTick = tick + 170 + Math.floor(Math.random() * 160);
+        if (Math.random() > 0.36) return;
+
+        const kind = Math.random() < 0.55 ? "heal" : "clear";
+        items.push({
+          kind,
+          x: canvas.width + 24,
+          y: world === "sky" ? 92 + Math.random() * 52 : 120 + Math.random() * 42,
+          w: 16,
+          h: 16,
+          drift: 0.95 + Math.random() * 0.25,
+        });
+      }
+
+      function rectIntersects(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      }
+
+      function getObstacleRect(o) {
+        const hb = o.hitbox;
+        return { x: o.x + hb.x, y: o.y + hb.y, w: hb.w, h: hb.h };
+      }
+
+      function getDinoRect() {
+        const topInset = dino.crouching ? 6 : 8;
+        return {
+          x: dino.x + 6,
+          y: dino.y + topInset,
+          w: dino.w - 14,
+          h: dino.h - (topInset + 4),
+        };
+      }
+
+      function canTakeDamage() {
+        return tick >= invincibleUntil && dashFrames === 0;
+      }
+
+      function damagePlayer() {
+        if (!canTakeDamage()) return;
+        hp -= 1;
+        invincibleUntil = tick + 42;
+        if (hp <= 0) {
+          gameOver = true;
+          best = Math.max(best, Math.floor(score));
+        }
+      }
+
+      function spawnForwardBossShot(speedBase, size = 9, yOffset = 0) {
+        const v = speedBase;
+        bossShots.push({
+          kind: "orb",
+          x: boss.x + 14,
+          y: boss.y + boss.h * 0.45 + yOffset,
+          w: size,
+          h: size,
+          vx: -v,
+          vy: 0,
+        });
+      }
+
+      function updateBoss() {
+        if (!boss.active) return;
+        const floatOffset = Math.sin(tick * 0.05) * 16;
+
+        if (boss.type === 1) {
+          const topY = 0;
+          const bottomY = groundY - boss.h;
+          const t = (Math.sin(tick * 0.045) + 1) * 0.5;
+          boss.y = topY + (bottomY - topY) * t;
+          if (tick >= nextBossShotTick) {
+            spawnForwardBossShot(5.8 + bossLevel * 0.2, 9);
+            nextBossShotTick = tick + 44 + Math.floor(Math.random() * 30);
+          }
+        } else if (boss.type === 2) {
+          if (boss.phase === "idle") {
+            boss.x = canvas.width - boss.w - 70 + Math.sin(tick * 0.03) * 46;
+            boss.y = 28 + floatOffset * 0.6;
+            if (tick >= nextBossShotTick) {
+              spawnForwardBossShot(6 + bossLevel * 0.16, 8);
+              nextBossShotTick = tick + 22 + Math.floor(Math.random() * 16);
+            }
+            if (tick >= nextBossSkillTick) {
+              boss.phase = "dive";
+              boss.vx = -3.8;
+              boss.vy = 11 + Math.min(4, bossLevel * 0.3);
+            }
+          } else if (boss.phase === "dive") {
+            boss.x += boss.vx;
+            boss.y += boss.vy;
+            if (boss.y + boss.h >= groundY - 4) {
+              boss.phase = "rise";
+              boss.vy = -7;
+            }
+          } else if (boss.phase === "rise") {
+            boss.y += boss.vy;
+            if (boss.y <= 28) {
+              boss.phase = "idle";
+              nextBossSkillTick = tick + 56 + Math.floor(Math.random() * 30);
+            }
+          }
+        } else if (boss.type === 3) {
+          boss.y = 72 + floatOffset * 0.45;
+          boss.x += Math.sin(tick * 0.035) * 2.1;
+          boss.x = Math.max(canvas.width - boss.w - 160, Math.min(canvas.width - boss.w - 24, boss.x));
+
+          if (tick >= nextBossShotTick) {
+            const v = 6.2 + bossLevel * 0.15;
+            spawnForwardBossShot(v, 8, -10);
+            spawnForwardBossShot(v, 8, 0);
+            spawnForwardBossShot(v, 8, 10);
+            nextBossShotTick = tick + 20 + Math.floor(Math.random() * 12);
+          }
+
+          if (tick >= nextBossSkillTick) {
+            bossShots.push({
+              kind: "wave",
+              x: boss.x,
+              y: groundY - 10,
+              w: 26,
+              h: 10,
+              vx: -9,
+              vy: 0,
+            });
+            nextBossSkillTick = tick + 52 + Math.floor(Math.random() * 26);
+          }
+        } else {
+          if (boss.phase === "idle") {
+            boss.y = groundY - boss.h;
+            boss.x = canvas.width - boss.w - 58 + Math.sin(tick * 0.03) * 16;
+            if (tick >= nextBossSkillTick) {
+              boss.phase = "fly";
+              nextBossSkillTick = tick + 170;
+            }
+          } else {
+            boss.y = 30 + Math.sin(tick * 0.06) * 20;
+            boss.x = canvas.width - boss.w - 80 + Math.sin(tick * 0.04) * 48;
+
+            if (tick >= nextBossShotTick) {
+              bossShots.push({
+                kind: "egg",
+                x: boss.x + 28 + Math.random() * 50,
+                y: boss.y + boss.h - 8,
+                w: 10,
+                h: 12,
+                vx: -2 - Math.random() * 1.5,
+                vy: 3.5 + Math.random() * 0.8,
+              });
+              nextBossShotTick = tick + 12 + Math.floor(Math.random() * 10);
+            }
+
+            if (tick >= nextBossSkillTick) {
+              boss.phase = "idle";
+              nextBossSkillTick = tick + 90 + Math.floor(Math.random() * 60);
+            }
+          }
+        }
+
+        for (let i = beams.length - 1; i >= 0; i--) {
+          const b = beams[i];
+          b.x += b.speed;
+          if (b.x > canvas.width + 30) {
+            beams.splice(i, 1);
+            continue;
+          }
+
+          if (rectIntersects(b, { x: boss.x, y: boss.y, w: boss.w, h: boss.h })) {
+            beams.splice(i, 1);
+            boss.hp -= beamDamage;
+            if (boss.hp <= 0) {
+              finishBossMode();
+              return;
+            }
+          }
+        }
+
+        const dRect = getDinoRect();
+
+        for (let i = bossShots.length - 1; i >= 0; i--) {
+          const s = bossShots[i];
+          s.x += s.vx;
+          s.y += s.vy;
+
+          if (s.kind === "wave" && s.w < 64) s.w += 1.2;
+          if (s.kind === "egg") s.vy += 0.15;
+
+          if (s.x < -100 || s.x > canvas.width + 100 || s.y < -80 || s.y > canvas.height + 100) {
+            bossShots.splice(i, 1);
+            continue;
+          }
+
+          if (rectIntersects(dRect, s)) {
+            damagePlayer();
+            bossShots.splice(i, 1);
+          }
+        }
+
+        if (rectIntersects(dRect, { x: boss.x + 8, y: boss.y + 8, w: boss.w - 16, h: boss.h - 14 })) damagePlayer();
+      }
+
+      function updateTransition() {
+        if (transitionTimer <= 0) {
+          world = "sky";
+          mode = "run";
+          dino.x = 60;
+          dino.y = groundY - dino.h;
+          nextBossScore = Math.floor(score) + 100;
+          setToast("进入天空关卡");
+          return;
+        }
+
+        transitionTimer -= 1;
+        dino.x += 1.5;
+        dino.y = groundY - dino.h - (95 - transitionTimer) * 0.45;
+      }
+
+      function update() {
+        if (gameOver) return;
+
+        tick += 1;
+        if (mode === "run") score += 0.1;
+        speed = 7 + Math.min(8, Math.floor(score / 120));
+        groundOffset = (groundOffset + speed) % 36;
+        if (beamCooldown > 0) beamCooldown -= 1;
+        if (dashCooldown > 0) dashCooldown -= 1;
+
+        if (mode !== "transition") {
+          dino.vy += gravity;
+          dino.y += dino.vy;
+
+          if (dino.y <= ceilingY) {
+            dino.y = ceilingY;
+            if (dino.vy < 0) dino.vy = 0;
+          }
+
+          if (dino.y >= groundY - dino.h) {
+            dino.y = groundY - dino.h;
+            dino.vy = 0;
+            dino.onGround = true;
+            dino.jumpsUsed = 0;
+          } else {
+            dino.onGround = false;
+          }
+
+          if (!dino.onGround && dino.crouching) setCrouch(false);
+        }
+
+        if (dashFrames > 0) {
+          dino.x += dashDir * 11;
+          dashFrames -= 1;
+        }
+
+        if (mode === "boss") {
+          if (keys.left) dino.x -= 6;
+          if (keys.right) dino.x += 6;
+          dino.x = Math.max(14, Math.min(canvas.width - dino.w - 14, dino.x));
+        } else if (mode === "run") {
+          dino.x += (60 - dino.x) * 0.16;
+        }
+
+        dino.runFrame = (dino.runFrame + 1) % 16;
+
+        if (mode === "run") {
+          spawnObstacle();
+          spawnItem();
+          if (Math.floor(score) >= nextBossScore) startBossMode();
+        } else if (mode === "boss") {
+          updateBoss();
+        } else {
+          updateTransition();
+        }
+
+        for (let i = obstacles.length - 1; mode === "run" && i >= 0; i--) {
+          const o = obstacles[i];
+          let move = speed * (o.drift || 1);
+
+          if (o.rushFrames && o.rushFrames > 0) {
+            move += 8 + speed * 0.45;
+            o.rushFrames -= 1;
+          }
+
+          o.x -= move;
+
+          if (o.sweepMin !== undefined && o.sweepMax !== undefined) {
+            const span = o.sweepMax - o.sweepMin;
+            const t = (Math.sin(tick * o.bobSpeed + o.bobPhase) + 1) * 0.5;
+            o.y = o.sweepMin + span * t;
+          } else {
+            o.y = o.baseY + Math.sin(tick * o.bobSpeed + o.bobPhase) * o.bobAmp;
+          }
+
+          if (rectIntersects(getDinoRect(), getObstacleRect(o))) {
+            damagePlayer();
+            obstacles.splice(i, 1);
+            continue;
+          }
+
+          if (o.x + o.w < -40) obstacles.splice(i, 1);
+        }
+
+        for (let i = items.length - 1; mode === "run" && i >= 0; i--) {
+          const it = items[i];
+          it.x -= speed * (it.drift || 1);
+
+          if (rectIntersects(getDinoRect(), it)) {
+            if (it.kind === "heal") {
+              hp = Math.min(maxHp, hp + 2);
+              setToast("道具: 恢复 2 点生命", 100);
+            } else {
+              obstacles.length = 0;
+              setToast("道具: 清屏", 100);
+            }
+            items.splice(i, 1);
+            continue;
+          }
+
+          if (it.x + it.w < -20) items.splice(i, 1);
+        }
+      }
+
+      function drawGround() {
+        if (world === "sky") {
+          ctx.fillStyle = "#efefef";
+          ctx.fillRect(0, 0, canvas.width, groundY + 8);
+          ctx.strokeStyle = "#c7c7c7";
+          for (let i = 0; i < 6; i++) {
+            const cx = (i * 180 + (tick * 0.8) % 180) % (canvas.width + 50) - 30;
+            ctx.beginPath();
+            ctx.arc(cx, 46 + (i % 2) * 18, 14, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+
+        ctx.strokeStyle = "#535353";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, groundY);
+        ctx.lineTo(canvas.width, groundY);
+        ctx.stroke();
+
+        ctx.fillStyle = "#9a9a9a";
+        for (let x = -groundOffset; x < canvas.width; x += 36) {
+          ctx.fillRect(x, groundY + 4, 14, 2);
+        }
+
+        if (mode === "transition") {
+          ctx.strokeStyle = "#808080";
+          ctx.lineWidth = 2;
+          for (let i = 0; i < 6; i++) {
+            const sx = 150 + i * 24;
+            const sy = groundY - 8 - i * 9;
+            ctx.strokeRect(sx, sy, 24, 9);
+          }
+        }
+      }
+
+      function drawDino() {
+        if (tick < invincibleUntil && Math.floor(tick / 3) % 2 === 0) return;
+
+        const x = dino.x;
+        const y = dino.y;
+        const legLift = dino.runFrame < 8 ? 0 : 2;
+        ctx.fillStyle = "#535353";
+
+        if (dino.crouching) {
+          ctx.fillRect(x + 2, y + 17, 12, 7);
+          ctx.fillRect(x + 10, y + 13, 28, 14);
+          ctx.fillRect(x + 30, y + 5, 18, 14);
+          ctx.fillRect(x + 44, y + 9, 8, 5);
+          ctx.fillRect(x + 20, y + 17, 5, 4);
+          ctx.fillStyle = "#f7f7f7";
+          ctx.fillRect(x + 41, y + 9, 2, 2);
+          ctx.fillStyle = "#535353";
+          ctx.fillRect(x + 15, y + 25 + legLift, 9, 5);
+          ctx.fillRect(x + 28, y + 25 + (2 - legLift), 10, 5);
+          return;
+        }
+
+        ctx.fillRect(x + 1, y + 24, 12, 8);
+        ctx.fillRect(x + 9, y + 11, 23, 25);
+        ctx.fillRect(x + 24, y + 2, 20, 16);
+        ctx.fillRect(x + 39, y + 9, 8, 4);
+        ctx.fillRect(x + 17, y + 19, 6, 6);
+        ctx.fillRect(x + 20, y + 24, 5, 4);
+        ctx.fillStyle = "#f7f7f7";
+        ctx.fillRect(x + 36, y + 6, 2, 2);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(x + 11, y + 36 + legLift, 10, 11);
+        ctx.fillRect(x + 24, y + 36 + (2 - legLift), 10, 11);
+
+        if (dashFrames > 0) {
+          ctx.fillStyle = "#9a9a9a";
+          ctx.fillRect(x - 8, y + 26, 6, 10);
+          ctx.fillRect(x - 14, y + 29, 4, 8);
+        }
+      }
+
+      function drawPoop(x, y, w, h) {
+        ctx.beginPath();
+        ctx.moveTo(x + w * 0.18, y + h * 0.92);
+        ctx.quadraticCurveTo(x + w * 0.5, y + h * 0.7, x + w * 0.82, y + h * 0.92);
+        ctx.quadraticCurveTo(x + w * 0.9, y + h * 0.72, x + w * 0.74, y + h * 0.58);
+        ctx.quadraticCurveTo(x + w * 0.84, y + h * 0.46, x + w * 0.64, y + h * 0.34);
+        ctx.quadraticCurveTo(x + w * 0.68, y + h * 0.22, x + w * 0.52, y + h * 0.12);
+        ctx.quadraticCurveTo(x + w * 0.36, y + h * 0.2, x + w * 0.39, y + h * 0.33);
+        ctx.quadraticCurveTo(x + w * 0.15, y + h * 0.45, x + w * 0.28, y + h * 0.6);
+        ctx.quadraticCurveTo(x + w * 0.1, y + h * 0.73, x + w * 0.18, y + h * 0.92);
+        ctx.fill();
+      }
+
+      function drawCar(o) {
+        const x = o.x;
+        const y = o.y;
+        const wheelBounce = Math.sin(tick * 0.7 + o.bobPhase) > 0 ? 0 : 1;
+        ctx.fillRect(x + 4, y + 9, 46, 11);
+        ctx.fillRect(x + 14, y + 2, 20, 9);
+        ctx.fillStyle = "#f7f7f7";
+        ctx.fillRect(x + 18, y + 4, 12, 4);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(x + 8, y + 18 + wheelBounce, 9, 5);
+        ctx.fillRect(x + 37, y + 18 + (1 - wheelBounce), 9, 5);
+      }
+
+      function drawRobot(o) {
+        const x = o.x;
+        const y = o.y;
+        const armOffset = Math.sin(tick * 0.5 + o.bobPhase) > 0 ? 1 : -1;
+        ctx.fillRect(x + 8, y + 1, 18, 6);
+        ctx.fillRect(x + 4, y + 7, 26, 18);
+        ctx.fillStyle = "#f7f7f7";
+        ctx.fillRect(x + 9, y + 12, 5, 4);
+        ctx.fillRect(x + 18, y + 12, 5, 4);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(x + 1 + armOffset, y + 11, 5, 11);
+        ctx.fillRect(x + 28 - armOffset, y + 11, 5, 11);
+        ctx.fillRect(x + 8, y + 25, 7, 12);
+        ctx.fillRect(x + 19, y + 25, 7, 12);
+      }
+
+      function drawWingedPoop(o) {
+        const x = o.x;
+        const y = o.y;
+        const w = o.w;
+        const h = o.h;
+        const flap = (Math.sin(tick * 0.3 + x * 0.02) + 1) * 0.5;
+        const wingLift = -2 + flap * 8;
+
+        ctx.beginPath();
+        ctx.moveTo(x + 4, y + h * 0.56);
+        ctx.quadraticCurveTo(x - 13, y + wingLift, x + 3, y + h * 0.78);
+        ctx.quadraticCurveTo(x - 2, y + h * 0.62, x + 4, y + h * 0.56);
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(x + w - 4, y + h * 0.56);
+        ctx.quadraticCurveTo(x + w + 15, y + wingLift, x + w - 3, y + h * 0.78);
+        ctx.quadraticCurveTo(x + w + 2, y + h * 0.62, x + w - 4, y + h * 0.56);
+        ctx.fill();
+
+        drawPoop(x + 6, y + 2, w - 12, h - 2);
+      }
+
+      function drawMilkTea(o) {
+        const x = o.x;
+        const y = o.y;
+        const strawShake = Math.sin(tick * 0.8 + o.bobPhase) > 0 ? 0 : 1;
+        ctx.fillRect(x + 5, y + 8, 20, 28);
+        ctx.fillStyle = "#f7f7f7";
+        ctx.fillRect(x + 7, y + 11, 16, 3);
+        ctx.fillRect(x + 12, y + 1 - strawShake, 2, 9);
+        ctx.fillRect(x + 12, y + 1 - strawShake, 8, 2);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(x + 8, y + 27, 4, 4);
+        ctx.fillRect(x + 14, y + 27, 4, 4);
+        ctx.fillRect(x + 20, y + 27, 3, 3);
+      }
+
+      function drawBird(o) {
+        const x = o.x;
+        const y = o.y;
+        const flap = Math.sin(tick * 0.4 + o.x * 0.03) > 0 ? 1 : -1;
+        ctx.fillRect(x + 9, y + 8, 18, 12);
+        ctx.fillRect(x + 24, y + 10, 10, 6);
+        ctx.fillStyle = "#f7f7f7";
+        ctx.fillRect(x + 26, y + 11, 2, 2);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(x + 4, y + 9 + flap, 8, 5);
+        ctx.fillRect(x + 12, y + 9 - flap, 8, 5);
+      }
+
+      function drawSword(o) {
+        const x = o.x;
+        const y = o.y;
+        ctx.fillRect(x + 6, y, 4, 30);
+        ctx.fillRect(x + 3, y + 29, 10, 3);
+        ctx.fillRect(x + 0, y + 32, 16, 8);
+      }
+
+      function drawObstacle(o) {
+        ctx.fillStyle = "#535353";
+        if (o.kind === "car") return void drawCar(o);
+        if (o.kind === "robot") return void drawRobot(o);
+        if (o.kind === "wingPoop") return void drawWingedPoop(o);
+        if (o.kind === "milkTea") return void drawMilkTea(o);
+        if (o.kind === "bird") return void drawBird(o);
+        if (o.kind === "sword") return void drawSword(o);
+        drawPoop(o.x, o.y, o.w, o.h);
+      }
+
+      function drawItems() {
+        for (const it of items) {
+          ctx.fillStyle = "#535353";
+          ctx.strokeStyle = "#535353";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(it.x, it.y, it.w, it.h);
+          if (it.kind === "heal") {
+            ctx.fillRect(it.x + 6, it.y + 3, 4, 10);
+            ctx.fillRect(it.x + 3, it.y + 6, 10, 4);
+          } else {
+            ctx.fillRect(it.x + 3, it.y + 7, 10, 2);
+            ctx.fillRect(it.x + 7, it.y + 3, 2, 10);
+          }
+        }
+      }
+
+      function drawBoss() {
+        if (!boss.active) return;
+
+        ctx.fillStyle = "#535353";
+        if (boss.type === 1) {
+          drawPoop(boss.x + 18, boss.y + 10, boss.w - 22, boss.h - 12);
+          ctx.fillRect(boss.x + 12, boss.y + boss.h * 0.45, 10, 8);
+        } else if (boss.type === 2) {
+          ctx.fillRect(boss.x + 20, boss.y + 18, 64, 30);
+          ctx.fillRect(boss.x + 70, boss.y + 24, 36, 16);
+          ctx.beginPath();
+          ctx.moveTo(boss.x + 10, boss.y + 30);
+          ctx.lineTo(boss.x - 22, boss.y + 8);
+          ctx.lineTo(boss.x + 8, boss.y + 44);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(boss.x + 90, boss.y + 30);
+          ctx.lineTo(boss.x + 132, boss.y + 6);
+          ctx.lineTo(boss.x + 96, boss.y + 44);
+          ctx.fill();
+          ctx.fillRect(boss.x + 56, boss.y + 46, 6, 12);
+          ctx.fillRect(boss.x + 72, boss.y + 46, 6, 12);
+        } else if (boss.type === 3) {
+          ctx.fillRect(boss.x + 10, boss.y + 24, 74, 44);
+          ctx.fillRect(boss.x + 64, boss.y + 10, 48, 22);
+          ctx.fillRect(boss.x + 6, boss.y + 40, 12, 18);
+          ctx.fillRect(boss.x + 28, boss.y + 68, 16, 24);
+          ctx.fillRect(boss.x + 56, boss.y + 68, 16, 24);
+          ctx.fillRect(boss.x + 96, boss.y + 22, 28, 14);
+        } else {
+          ctx.fillRect(boss.x + 20, boss.y + 26, 62, 34);
+          ctx.fillRect(boss.x + 72, boss.y + 24, 36, 20);
+          ctx.fillRect(boss.x + 14, boss.y + 58, 14, 18);
+          ctx.fillRect(boss.x + 58, boss.y + 58, 14, 18);
+          ctx.beginPath();
+          ctx.moveTo(boss.x + 42, boss.y + 18);
+          ctx.lineTo(boss.x + 34, boss.y + 4);
+          ctx.lineTo(boss.x + 50, boss.y + 4);
+          ctx.fill();
+        }
+
+        for (const b of beams) {
+          ctx.fillRect(b.x, b.y, b.w, b.h);
+          ctx.fillRect(b.x + b.w, b.y + 1, 3, 2);
+        }
+
+        for (const s of bossShots) {
+          if (s.kind === "wave") {
+            ctx.fillRect(s.x, s.y, s.w, s.h);
+          } else if (s.kind === "egg") {
+            ctx.fillRect(s.x, s.y, s.w, s.h);
+            ctx.fillRect(s.x + 3, s.y + 2, 4, 2);
+          } else {
+            ctx.fillRect(s.x, s.y, s.w, s.h);
+            ctx.fillRect(s.x + 2, s.y - 2, 5, 2);
+          }
+        }
+
+        const barW = 130;
+        const ratio = Math.max(0, boss.hp) / boss.maxHp;
+        ctx.strokeStyle = "#535353";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(canvas.width / 2 - barW / 2, 14, barW, 10);
+        ctx.fillStyle = "#535353";
+        ctx.fillRect(canvas.width / 2 - barW / 2 + 2, 16, (barW - 4) * ratio, 6);
+      }
+
+      function drawHud() {
+        ctx.fillStyle = "#535353";
+        ctx.font = "bold 20px Arial";
+        ctx.textAlign = "right";
+        ctx.fillText(`HI ${String(best).padStart(5, "0")}  ${String(Math.floor(score)).padStart(5, "0")}`, canvas.width - 16, 30);
+
+        ctx.textAlign = "left";
+        ctx.font = "bold 14px Arial";
+        ctx.fillText(`HP ${hp}/${maxHp}`, 16, 29);
+        for (let i = 0; i < maxHp; i++) {
+          const x = 44 + i * 15;
+          ctx.strokeStyle = "#535353";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(x, 18, 12, 9);
+          if (i < hp) {
+            ctx.fillStyle = "#535353";
+            ctx.fillRect(x + 2, 20, 8, 5);
+          } else {
+            ctx.fillStyle = "#b8b8b8";
+            ctx.fillRect(x + 2, 20, 8, 5);
+          }
+        }
+
+        ctx.fillStyle = dashCooldown <= 0 ? "#535353" : "#9f9f9f";
+        ctx.fillText(`DASH ${dashCooldown <= 0 ? "READY" : dashCooldown}`, 16, 47);
+
+        if (mode === "boss" && !gameOver) {
+          const bossName =
+            boss.type === 1
+              ? "大便 Boss"
+              : boss.type === 2
+                ? "飞鸟 Boss"
+                : boss.type === 3
+                  ? "强化恐龙 Boss"
+                  : "母鸡 Boss";
+          ctx.textAlign = "center";
+          ctx.font = "bold 16px Arial";
+          ctx.fillStyle = "#535353";
+          ctx.fillText(`BOSS 战 ${bossLevel} - ${bossName}`, canvas.width / 2, 44);
+        }
+
+        if (toastText && tick <= toastUntil) {
+          ctx.textAlign = "center";
+          ctx.font = "bold 15px Arial";
+          ctx.fillStyle = "#535353";
+          ctx.fillText(toastText, canvas.width / 2, 66);
+        }
+
+        if (gameOver) {
+          ctx.textAlign = "center";
+          ctx.font = "bold 28px Arial";
+          ctx.fillStyle = "#535353";
+          ctx.fillText("GAME OVER", canvas.width / 2, 95);
+          ctx.font = "16px Arial";
+          ctx.fillText("按空格或 R 重新开始", canvas.width / 2, 124);
+        }
+      }
+
+      function render() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawGround();
+        drawDino();
+        items.forEach(() => {});
+        obstacles.forEach(drawObstacle);
+        drawItems();
+        drawBoss();
+        drawHud();
+      }
+
+      function loop() {
+        update();
+        render();
+        requestAnimationFrame(loop);
+      }
+
+      restart();
+      loop();
+    </script>
+  </body>
+</html>
